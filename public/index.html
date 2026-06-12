@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>德州扑克 · Texas Hold'em</title>
+<link rel="stylesheet" href="/style.css"/>
+</head>
+<body>
+<div id="app">
+
+  <!-- LOBBY -->
+  <div id="lobby" class="screen">
+    <div class="lobby-card">
+      <h1>🎰 德州扑克</h1>
+      <p class="subtitle">多人在线对战 · 最多 10 人同桌</p>
+
+      <div class="row">
+        <label>你的昵称
+          <input id="playerName" maxlength="12" placeholder="比如：小明"/>
+        </label>
+      </div>
+
+      <div class="row" id="hostControls" style="display:none">
+        <h3>🏠 房主设置（仅第一位进入的玩家可见）</h3>
+        <div class="cols">
+          <label>小盲 <input id="sb" type="number" min="1" value="10"/></label>
+          <label>大盲 <input id="bb" type="number" min="2" value="20"/></label>
+          <label>起始筹码 <input id="sc" type="number" min="10" value="1000"/></label>
+          <label>思考时间(秒) <input id="tt" type="number" min="10" max="120" value="30"/></label>
+        </div>
+        <div class="row">
+          <label>房间名 <input id="rn" maxlength="20" value="德州扑克房间"/></label>
+        </div>
+        <button id="btnSaveSettings" class="btn">保存设置</button>
+        <button id="btnStartHand" class="btn btn-primary">开始下一手牌</button>
+      </div>
+
+      <div class="row">
+        <button id="btnJoin" class="btn btn-primary btn-lg">加入桌子</button>
+      </div>
+
+      <div id="joinError" class="error" style="display:none"></div>
+    </div>
+  </div>
+
+  <!-- GAME TABLE -->
+  <div id="game" class="screen" style="display:none">
+    <header class="topbar">
+      <div class="brand">🎰 <span id="roomName">德州扑克房间</span></div>
+      <div class="meta">
+        <span>小盲 <b id="lblSB">10</b></span>
+        <span>大盲 <b id="lblBB">20</b></span>
+        <span>第 <b id="lblHand">0</b> 手</span>
+        <span id="phaseTag" class="tag">准备中</span>
+      </div>
+      <div class="right">
+        <span id="hostBadge" class="tag tag-host" style="display:none">👑 房主</span>
+        <button id="btnHostStart" class="btn btn-small" style="display:none">开始下一手</button>
+        <button id="btnLeave" class="btn btn-small btn-ghost">离开</button>
+      </div>
+    </header>
+
+    <main class="table-wrap">
+      <div id="table" class="table">
+        <div id="community" class="community"></div>
+        <div class="pot"><span>底池</span><b id="potAmount">0</b></div>
+        <div id="timer" class="timer" style="display:none">30</div>
+        <!-- seats inserted via JS -->
+        <div id="seats"></div>
+        <!-- action area -->
+        <div id="actionBar" class="action-bar">
+          <button id="btnFold" class="btn action-btn">弃牌 (Fold)</button>
+          <button id="btnCheck" class="btn action-btn">过牌 (Check)</button>
+          <button id="btnCall" class="btn action-btn btn-primary">跟注 <b id="callAmount">-</b></button>
+          <div class="raise-box">
+            <input id="raiseInput" type="range" min="0" max="1000" value="0"/>
+            <div class="raise-row">
+              <input id="raiseAmount" type="number" min="0" value="0"/>
+              <button id="btnRaise" class="btn action-btn btn-primary">加注到</button>
+              <button id="btnAllIn" class="btn action-btn btn-danger">全下 (All-in)</button>
+            </div>
+          </div>
+        </div>
+        <div id="winnersBanner" class="winners"></div>
+      </div>
+
+      <aside class="sidebar">
+        <div class="panel">
+          <h3>🪪 我的信息</h3>
+          <div class="info-row"><span>昵称</span><b id="meName">-</b></div>
+          <div class="info-row"><span>筹码</span><b id="meChips">-</b></div>
+          <div class="info-row"><span>座位</span><b id="meSeat">-</b></div>
+          <div class="info-row"><span>手牌</span><b id="meHand">-</b></div>
+        </div>
+        <div class="panel">
+          <h3>💬 聊天</h3>
+          <div id="chatBox" class="chat-box"></div>
+          <form id="chatForm" class="chat-row">
+            <input id="chatInput" maxlength="140" placeholder="说点什么..."/>
+            <button class="btn btn-small" type="submit">发送</button>
+          </form>
+        </div>
+        <div class="panel">
+          <h3>📜 游戏日志</h3>
+          <div id="logBox" class="log-box"></div>
+        </div>
+      </aside>
+    </main>
+  </div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
