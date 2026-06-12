@@ -1,659 +1,739 @@
-// Texas Hold'em Server — Express + Socket.io
+// ===========================================================
+// Texas Hold'em Poker Server v3 (WePoker 风格)
+// ===========================================================
 const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
 const { createDeck, evalHand, HAND_NAMES } = require('./game');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' } });
 
-app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
 
-// ===== Global Room State =====
-// Single table lobby (simple): up to 10 players. First player becomes host.
-const MAX_SEATS = 10;
+// ============ 用户数据 ============
+const DATA_FILE = path.join(__dirname, 'users.json');
+function loadUsers() {
+  try {
+    if (fs.existsSync(DATA_FILE)) return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+  } catch (e) {}
+  return {};
+}
+function saveUsers(u) {
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(u, null, 2)); } catch (e) {}
+}
+let users = loadUsers();
+function hashPass(p) {
+  return crypto.createHash('sha256').update(p + '_salt_texas2024_v3').digest('hex');
+}
+
+// ============ HTTP 接口 ============
+app.post('/api/register', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!username || !password) return res.json({ ok: false, error: '用户名密码必填' });
+  const uname = String(username).trim();
+  if (uname.length < 2 || uname.length > 12) return res.json({ ok: false, error: '用户名 2-12 字' });
+  if (String(password).length < 4) return res.json({ ok: false, error: '密码至少 4 位' });
+  if (users[uname]) return res.json({ ok: false, error: '用户名已存在' });
+  users[uname] = { password: hashPass(password), registeredAt: Date.now(), stats: { hands: 0, wins: 0 } };
+  saveUsers(users);
+  res.json({ ok: true });
+});
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body || {};
+  if (!users[username] || users[username].password !== hashPass(password))
+    return res.json({ ok: false, error: '用户名或密码错误' });
+  res.json({ ok: true });
+});
+app.get('/api/health', (req, res) => res.json({ ok: true, online: usernameToSocket.size }));
+
+// ============ 在线玩家 ============
+const usernameToSocket = new Map();
+
+// ============ 房间状态 ============
 const room = {
-  seats: new Array(MAX_SEATS).fill(null), // {id, name, chips, hand:[], folded, allIn, bet, totalBet, isHost, disconnected}
   settings: {
     smallBlind: 10,
     bigBlind: 20,
-    startingChips: 1000,
-    turnTime: 30, // seconds
-    name: '德州扑克房间',
+    startingChips: 1500,
+    turnTime: 30,
+    maxPlayers: 9,
+    ante: 0,
+    hostUsername: null,
   },
-  phase: 'lobby', // lobby | preflop | flop | turn | river | showdown | handEnd
+  phase: 'lobby',             // lobby | preflop | flop | turn | river | showdown | handEnd
+  seats: [],                  // {username, chips, hand:[], folded, allIn, bet, totalBet, sitOut, handName, handEval}
   deck: null,
   community: [],
   pot: 0,
-  currentBet: 0,
+  currentBet: 0,              // 当前赌注（本轮到该玩家需跟注到的值）
+  minRaise: 0,                // 最小加注额（相对 currentBet）
   dealerIdx: -1,
   currentIdx: -1,
-  lastAggressorIdx: -1,
   handsPlayed: 0,
-  minRaise: 0,
   log: [],
-  showdownHands: {}, // seatIdx -> hand (for reveal at showdown)
-  winners: [],       // last hand winners
-  handTimer: null,
+  winnersInfo: [],
+  turnTimer: null,
+  turnTimeout: null,
+  lastActionUsername: null,
 };
-
-function activeSeats() {
-  return room.seats.map((s, i) => ({ s, i })).filter(x => x.s && !x.s.disconnected);
-}
-function playersInHand() {
-  return room.seats.map((s, i) => ({ s, i })).filter(x => x.s && !x.s.folded && x.s.chips + x.s.bet > 0);
-}
-function seatedPlayers() {
-  return room.seats.map((s, i) => ({ s, i })).filter(x => x.s !== null);
-}
-function findSeatById(id) {
-  for (let i = 0; i < MAX_SEATS; i++) {
-    if (room.seats[i] && room.seats[i].id === id) return i;
-  }
-  return -1;
-}
-function isHost(id) {
-  const seat = room.seats.find(s => s && s.id === id);
-  return seat && seat.isHost;
-}
-function pickHost() {
-  // assign first real player as host
-  const first = room.seats.findIndex(s => s && !s.disconnected);
-  if (first >= 0) room.seats[first].isHost = true;
-}
-
-function broadcastState() {
-  io.emit('state', publicState());
-}
-function publicState(privateForId) {
-  const seatsPub = room.seats.map((s, i) => {
-    if (!s) return null;
-    const isMe = privateForId && s.id === privateForId;
-    const showHand = (room.phase === 'showdown' && !s.folded) || (isMe && s.hand && s.hand.length > 0);
-    return {
-      seat: i,
-      name: s.name,
-      chips: s.chips,
-      bet: s.bet,
-      totalBet: s.totalBet || 0,
-      folded: s.folded,
-      allIn: s.allIn,
-      isHost: s.isHost,
-      disconnected: s.disconnected,
-      hand: showHand ? s.hand : (s.hand && s.hand.length ? [{ hidden: true }, { hidden: true }] : []),
-      handName: (room.phase === 'showdown' && !s.folded && s.handName) || '',
-    };
-  });
-  return {
-    seats: seatsPub,
-    settings: room.settings,
-    phase: room.phase,
-    community: room.community,
-    pot: room.pot,
-    currentBet: room.currentBet,
-    currentIdx: room.currentIdx,
-    dealerIdx: room.dealerIdx,
-    handsPlayed: room.handsPlayed,
-    log: room.log.slice(-50),
-    winners: room.winners,
-    minRaise: room.minRaise,
-    turnTimeLeft: room.turnTimeLeft || 0,
-    maxSeats: MAX_SEATS,
-  };
-}
 
 function addLog(msg) {
   const time = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-  room.log.push(`[${time}] ${msg}`);
-  if (room.log.length > 200) room.log.shift();
+  const entry = `[${time}] ${msg}`;
+  room.log.push(entry);
+  if (room.log.length > 150) room.log.shift();
+  io.emit('log', { msg: entry });
 }
 
-// ===== Connection =====
+function getPublicState() {
+  const seats = [];
+  const max = room.settings.maxPlayers;
+  for (let i = 0; i < max; i++) {
+    const s = room.seats[i];
+    if (!s) { seats.push(null); continue; }
+    seats.push({
+      seat: i,
+      username: s.username,
+      chips: s.chips,
+      bet: s.bet,
+      totalBet: s.totalBet,
+      folded: s.folded,
+      allIn: s.allIn,
+      sitOut: s.sitOut,
+      handName: s.handName || '',
+    });
+  }
+  return {
+    phase: room.phase,
+    seats,
+    settings: room.settings,
+    community: room.community,
+    pot: room.pot,
+    currentBet: room.currentBet,
+    minRaise: room.minRaise,
+    currentIdx: room.currentIdx,
+    dealerIdx: room.dealerIdx,
+    handsPlayed: room.handsPlayed,
+    winnersInfo: room.winnersInfo,
+    log: room.log.slice(-50),
+    lastActionUsername: room.lastActionUsername,
+  };
+}
+function broadcast() { io.emit('state', getPublicState()); }
+
+// ============ Socket 连接 ============
 io.on('connection', (socket) => {
-  socket.on('join', (payload, ack) => {
-    const name = (payload && payload.name || '').toString().slice(0, 12) || `玩家${Math.floor(Math.random() * 9000 + 1000)}`;
-    const seatIdx = findEmptySeat();
-    if (seatIdx < 0) {
-      ack && ack({ ok: false, error: '桌子已满（最多10人）' });
+  let username = null;
+
+  socket.on('auth', (data, ack) => {
+    const uname = data && data.username;
+    const pass = data && data.password;
+    if (!users[uname] || users[uname].password !== hashPass(pass)) {
+      ack && ack({ ok: false, error: '用户名或密码错误' });
       return;
     }
-    const isFirst = seatedPlayers().length === 0;
-    room.seats[seatIdx] = {
-      id: socket.id,
-      name,
-      chips: room.settings.startingChips,
-      hand: [],
-      folded: false,
-      allIn: false,
-      bet: 0,
-      totalBet: 0,
-      isHost: isFirst,
-      disconnected: false,
-    };
-    socket.join('table');
-    socket.data.seatIdx = seatIdx;
-    addLog(`${name} 坐到了座位 ${seatIdx + 1}`);
-    ack && ack({ ok: true, seatIdx, isHost: isFirst });
-    broadcastState();
-  });
-
-  socket.on('sit', (payload, ack) => {
-    // re-seat at a specific empty seat from lobby
-    const seatIdx = +payload.seatIdx;
-    if (seatIdx < 0 || seatIdx >= MAX_SEATS || room.seats[seatIdx]) {
-      ack && ack({ ok: false, error: '座位无效或已被占用' });
-      return;
+    // 踢掉同名旧连接
+    if (usernameToSocket.has(uname)) {
+      try { usernameToSocket.get(uname).disconnect(true); } catch (e) {}
     }
-    const currentSeat = findSeatById(socket.id);
-    if (currentSeat >= 0) {
-      ack && ack({ ok: false, error: '你已经在桌上了' });
-      return;
-    }
-    // Must have joined before (we use socket.id matching via 'join') — simplified: same as join
-    const name = (payload && payload.name || '').toString().slice(0, 12) || `玩家${Math.floor(Math.random() * 9000 + 1000)}`;
-    const isFirst = seatedPlayers().length === 0;
-    room.seats[seatIdx] = {
-      id: socket.id,
-      name,
-      chips: room.settings.startingChips,
-      hand: [],
-      folded: false,
-      allIn: false,
-      bet: 0,
-      totalBet: 0,
-      isHost: isFirst,
-      disconnected: false,
-    };
-    socket.data.seatIdx = seatIdx;
-    addLog(`${name} 坐到了座位 ${seatIdx + 1}`);
-    ack && ack({ ok: true, seatIdx });
-    broadcastState();
+    username = uname;
+    usernameToSocket.set(username, socket);
+    ack && ack({ ok: true, username });
+    addLog(`${username} 进入牌桌`);
+    broadcast();
   });
 
-  socket.on('leave', () => {
-    const seatIdx = findSeatById(socket.id);
-    if (seatIdx < 0) return;
-    const s = room.seats[seatIdx];
-    addLog(`${s.name} 离开了桌子`);
-    room.seats[seatIdx] = null;
-    if (s.isHost) pickHost();
-    broadcastState();
-  });
-
-  socket.on('updateSettings', (settings) => {
-    if (!isHost(socket.id)) return;
+  socket.on('sit', (seatIdx, ack) => {
+    if (!username) return;
     if (room.phase !== 'lobby' && room.phase !== 'handEnd') {
-      // Only allow between hands
-      if (room.phase !== 'lobby') return;
+      ack && ack({ ok: false, error: '游戏进行中，请稍等' });
+      return;
     }
-    const sb = Math.max(1, +settings.smallBlind || 10);
-    const bb = Math.max(sb * 2, +settings.bigBlind || sb * 2);
-    const sc = Math.max(bb * 10, +settings.startingChips || 1000);
-    const tt = Math.max(10, Math.min(120, +settings.turnTime || 30));
-    const name = (settings.name || '德州扑克房间').toString().slice(0, 20);
-    room.settings = { smallBlind: sb, bigBlind: bb, startingChips: sc, turnTime: tt, name };
-    // update chip count for unseated? leave seated as is; reset seated players' chips only when explicitly requested
-    addLog(`房主更新设置：小盲 ${sb} / 大盲 ${bb}，起始筹码 ${sc}，思考时间 ${tt}秒`);
-    broadcastState();
+    const max = room.settings.maxPlayers;
+    // 已坐下则返回现有位置
+    let curIdx = room.seats.findIndex((s) => s && s.username === username);
+    if (curIdx >= 0) { ack && ack({ ok: true, seat: curIdx }); return; }
+
+    let target = seatIdx;
+    if (target == null || target < 0 || target >= max || room.seats[target]) {
+      target = -1;
+      for (let i = 0; i < max; i++) {
+        if (!room.seats[i]) { target = i; break; }
+      }
+      if (target < 0) { ack && ack({ ok: false, error: '座位已满' }); return; }
+    }
+    if (!room.settings.hostUsername) room.settings.hostUsername = username;
+    room.seats[target] = {
+      username,
+      chips: room.settings.startingChips,
+      hand: [],
+      folded: false, allIn: false, sitOut: false,
+      bet: 0, totalBet: 0,
+      handName: '', handEval: null,
+    };
+    addLog(`${username} 坐到座位 ${target + 1}`);
+    ack && ack({ ok: true, seat: target });
+    broadcast();
+  });
+
+  socket.on('stand', () => {
+    if (!username) return;
+    if (room.phase !== 'lobby' && room.phase !== 'handEnd') return;
+    const idx = room.seats.findIndex((s) => s && s.username === username);
+    if (idx < 0) return;
+    const wasHost = room.settings.hostUsername === username;
+    room.seats[idx] = null;
+    if (wasHost) {
+      const next = room.seats.findIndex((s) => s);
+      room.settings.hostUsername = next >= 0 ? room.seats[next].username : null;
+      if (room.settings.hostUsername) addLog(`${room.settings.hostUsername} 接任房主`);
+    }
+    addLog(`${username} 离开座位`);
+    broadcast();
+  });
+
+  socket.on('kick', (seatIdx) => {
+    if (!username || username !== room.settings.hostUsername) return;
+    if (room.phase !== 'lobby' && room.phase !== 'handEnd') return;
+    const idx = +seatIdx;
+    const t = room.seats[idx];
+    if (!t) return;
+    addLog(`房主踢出了 ${t.username}`);
+    room.seats[idx] = null;
+    // 如果踢的是房主，自动转让
+    if (room.settings.hostUsername === t.username) {
+      const next = room.seats.findIndex((s) => s);
+      room.settings.hostUsername = next >= 0 ? room.seats[next].username : null;
+    }
+    broadcast();
+  });
+
+  socket.on('toggleSitOut', () => {
+    if (!username) return;
+    const idx = room.seats.findIndex((s) => s && s.username === username);
+    if (idx < 0) return;
+    room.seats[idx].sitOut = !room.seats[idx].sitOut;
+    addLog(`${username} ${room.seats[idx].sitOut ? '进入观战' : '恢复出战'}`);
+    broadcast();
+  });
+
+  socket.on('updateSettings', (s) => {
+    if (!username || username !== room.settings.hostUsername) return;
+    if (room.phase !== 'lobby' && room.phase !== 'handEnd') return;
+    const sb = Math.max(1, +s.smallBlind || 10);
+    const bb = Math.max(sb * 2, +s.bigBlind || sb * 2);
+    const chips = Math.max(bb * 10, +s.startingChips || 1000);
+    const tt = Math.max(10, Math.min(120, +s.turnTime || 30));
+    const maxP = Math.max(2, Math.min(10, +s.maxPlayers || 9));
+    const ante = Math.max(0, +s.ante || 0);
+    room.settings.smallBlind = sb;
+    room.settings.bigBlind = bb;
+    room.settings.startingChips = chips;
+    room.settings.turnTime = tt;
+    room.settings.maxPlayers = maxP;
+    room.settings.ante = ante;
+    // 同步调整 seats 数组长度（不覆盖已有）
+    while (room.seats.length < maxP) room.seats.push(null);
+    if (room.seats.length > maxP) room.seats.length = maxP;
+    // 更新未开始玩家筹码为新起始值
+    room.seats.forEach((seat) => {
+      if (seat) seat.chips = chips;
+    });
+    addLog(`房主更新设置：小盲${sb}/大盲${bb}/起始筹码${chips}/思考${tt}秒/上限${maxP}人/前注${ante}`);
+    broadcast();
   });
 
   socket.on('startHand', () => {
-    if (!isHost(socket.id)) return;
+    if (!username || username !== room.settings.hostUsername) return;
+    if (room.phase !== 'lobby' && room.phase !== 'handEnd') return;
     startHand();
   });
 
   socket.on('action', (action) => {
-    const seatIdx = findSeatById(socket.id);
-    if (seatIdx < 0 || seatIdx !== room.currentIdx) return;
-    handleAction(seatIdx, action);
+    if (!username) return;
+    const idx = room.seats.findIndex((s) => s && s.username === username);
+    if (idx < 0 || idx !== room.currentIdx) return;
+    const inGame = ['preflop', 'flop', 'turn', 'river'].includes(room.phase);
+    if (!inGame) return;
+    handleAction(idx, action);
   });
 
   socket.on('chat', (msg) => {
-    const seatIdx = findSeatById(socket.id);
-    if (seatIdx < 0) return;
-    const s = room.seats[seatIdx];
-    io.emit('chat', { name: s.name, msg: (msg || '').toString().slice(0, 140), time: Date.now() });
-  });
-
-  socket.on('sitBack', () => {
-    const seatIdx = findSeatById(socket.id);
-    if (seatIdx >= 0) {
-      room.seats[seatIdx].disconnected = false;
-      broadcastState();
-    }
-  });
-
-  socket.on('getState', () => {
-    socket.emit('state', publicState(socket.id));
+    if (!username || !msg) return;
+    io.emit('chat', { username, msg: String(msg).slice(0, 200), time: Date.now() });
   });
 
   socket.on('disconnect', () => {
-    const seatIdx = findSeatById(socket.id);
-    if (seatIdx < 0) return;
-    const s = room.seats[seatIdx];
-    // During a hand, mark disconnected but keep chips (auto-fold later)
-    if (room.phase === 'lobby' || room.phase === 'handEnd') {
-      addLog(`${s.name} 离开了桌子`);
-      room.seats[seatIdx] = null;
-      if (s.isHost) pickHost();
-    } else {
-      s.disconnected = true;
-      s.folded = true;
-      addLog(`${s.name} 掉线，被视为弃牌`);
-      if (seatIdx === room.currentIdx) {
-        advanceToNextActive();
-      }
+    if (!username) return;
+    usernameToSocket.delete(username);
+    const idx = room.seats.findIndex((s) => s && s.username === username);
+    if (idx >= 0 && room.phase !== 'lobby' && room.phase !== 'handEnd') {
+      room.seats[idx].folded = true;
+      addLog(`${username} 掉线，自动弃牌`);
+      if (idx === room.currentIdx) advanceTurn();
+      else broadcast();
     }
-    broadcastState();
   });
 });
 
-function findEmptySeat() {
-  for (let i = 0; i < MAX_SEATS; i++) {
-    if (!room.seats[i]) return i;
-  }
-  return -1;
-}
-
-// ===== Hand Logic =====
+// ============ 发手牌 ============
 function startHand() {
-  const live = seatedPlayers().filter(x => x.s.chips > 0);
-  if (live.length < 2) {
-    addLog('至少需要 2 个有筹码的玩家才能开始。');
-    broadcastState();
+  // 至少 2 位活跃（非观战 + 有筹码 + 未全下=0）
+  const actives = room.seats
+    .map((s, i) => ({ s, i }))
+    .filter((x) => x.s && !x.s.sitOut && x.s.chips > 0);
+  if (actives.length < 2) {
+    addLog('至少需要 2 位有筹码且出战的玩家才能开始');
+    broadcast();
     return;
   }
-  // reset per-hand state
-  room.seats.forEach(s => {
-    if (s) {
-      s.hand = []; s.folded = s.chips <= 0; s.allIn = false; s.bet = 0; s.totalBet = 0; s.handName = '';
-    }
-  });
+
+  room.phase = 'preflop';
+  room.handsPlayed++;
   room.deck = createDeck();
   room.community = [];
   room.pot = 0;
   room.currentBet = 0;
   room.minRaise = room.settings.bigBlind;
-  room.winners = [];
-  room.showdownHands = {};
-  room.phase = 'preflop';
-  room.handsPlayed++;
+  room.winnersInfo = [];
+  room.lastActionUsername = null;
 
-  // Advance dealer
-  if (room.dealerIdx < 0 || !room.seats[room.dealerIdx] || room.seats[room.dealerIdx].chips <= 0) {
-    room.dealerIdx = live[0].i;
+  room.seats.forEach((s) => {
+    if (s) {
+      s.hand = [];
+      s.folded = s.sitOut || s.chips <= 0;
+      s.allIn = false;
+      s.bet = 0; s.totalBet = 0;
+      s.handName = ''; s.handEval = null;
+    }
+  });
+
+  // 庄家位置
+  if (room.dealerIdx < 0 || !room.seats[room.dealerIdx] || room.seats[room.dealerIdx].sitOut) {
+    room.dealerIdx = findNextSeat(-1, (s) => !s.sitOut && s.chips > 0);
   } else {
-    let next = nextLivePlayer(room.dealerIdx);
+    let next = findNextSeat(room.dealerIdx, (s) => !s.sitOut && s.chips > 0);
+    if (next < 0) next = findNextSeat(-1, (s) => !s.sitOut && s.chips > 0);
     room.dealerIdx = next;
   }
 
-  // Blinds: SB = player after dealer, BB = player after SB. Heads-up handled.
-  const sbIdx = nextLivePlayer(room.dealerIdx);
-  const bbIdx = nextLivePlayer(sbIdx);
-  placeBet(sbIdx, room.settings.smallBlind, 'small blind');
-  placeBet(bbIdx, room.settings.bigBlind, 'big blind');
-  room.currentBet = room.settings.bigBlind;
+  const sbIdx = findNextSeat(room.dealerIdx, (s) => !s.sitOut && s.chips > 0);
+  const bbIdx = findNextSeat(sbIdx, (s) => !s.sitOut && s.chips > 0);
 
-  // Deal hole cards (2 each, to live players, starting after dealer)
-  for (let round = 0; round < 2; round++) {
-    let idx = nextLivePlayer(room.dealerIdx);
-    const visited = new Set();
-    while (idx !== room.dealerIdx && !visited.has(idx)) {
-      visited.add(idx);
-      if (room.seats[idx] && room.seats[idx].chips > 0) room.seats[idx].hand.push(room.deck.pop());
-      idx = nextLivePlayer(idx);
-    }
-    // dealer last
-    if (room.seats[room.dealerIdx].chips > 0) room.seats[room.dealerIdx].hand.push(room.deck.pop());
-    if (visited.size === 0) break;
-  }
-
-  // First to act preflop = after BB
-  room.currentIdx = nextActivePlayer(bbIdx);
-  room.lastAggressorIdx = bbIdx;
-
-  addLog(`—— 第 ${room.handsPlayed} 手牌开始 ——`);
-  addLog(`${room.seats[sbIdx].name} 下小盲 ${room.settings.smallBlind}，${room.seats[bbIdx].name} 下大盲 ${room.settings.bigBlind}`);
-  startTurnTimer();
-  broadcastState();
-  // emit private hands
-  for (let i = 0; i < MAX_SEATS; i++) {
-    if (room.seats[i] && room.seats[i].hand.length) {
-      io.to(room.seats[i].id).emit('yourHand', { seat: i, hand: room.seats[i].hand });
+  // 前注
+  if (room.settings.ante > 0) {
+    for (let i = 0; i < room.seats.length; i++) {
+      const s = room.seats[i];
+      if (s && !s.sitOut && s.chips > 0) {
+        const paid = Math.min(room.settings.ante, s.chips);
+        s.chips -= paid; s.bet += paid; s.totalBet += paid; room.pot += paid;
+      }
     }
   }
-}
 
-function nextLivePlayer(fromIdx) {
-  // find next seat with chips > 0, not null
-  for (let step = 1; step <= MAX_SEATS; step++) {
-    const idx = (fromIdx + step) % MAX_SEATS;
-    if (room.seats[idx] && room.seats[idx].chips > 0) return idx;
+  // 小盲
+  if (sbIdx >= 0) {
+    const s = room.seats[sbIdx];
+    const paid = Math.min(room.settings.smallBlind, s.chips);
+    s.chips -= paid; s.bet += paid; s.totalBet += paid; room.pot += paid;
+    if (s.chips === 0) s.allIn = true;
   }
-  return fromIdx;
-}
-function nextActivePlayer(fromIdx) {
-  // not folded, still has chips or bet > 0 (can act)
-  for (let step = 1; step <= MAX_SEATS; step++) {
-    const idx = (fromIdx + step) % MAX_SEATS;
+  // 大盲
+  if (bbIdx >= 0) {
+    const s = room.seats[bbIdx];
+    const paid = Math.min(room.settings.bigBlind, s.chips);
+    s.chips -= paid; s.bet += paid; s.totalBet += paid; room.pot += paid;
+    if (s.chips === 0) s.allIn = true;
+    room.currentBet = room.settings.bigBlind;
+    room.minRaise = room.settings.bigBlind;
+  }
+
+  // 发 2 张手牌
+  const activesForDeal = [];
+  for (let i = 0; i < room.seats.length; i++) {
+    const s = room.seats[i];
+    if (s && !s.sitOut && s.chips > 0) activesForDeal.push(i);
+  }
+  for (let r = 0; r < 2; r++) {
+    for (const idx of activesForDeal) {
+      if (room.deck.length > 0) room.seats[idx].hand.push(room.deck.pop());
+    }
+  }
+
+  // 单独发送玩家自己的手牌
+  for (const idx of activesForDeal) {
     const s = room.seats[idx];
-    if (s && !s.folded && (s.chips > 0 || s.bet > 0)) return idx;
+    const skt = usernameToSocket.get(s.username);
+    if (skt) skt.emit('yourHand', { seat: idx, hand: s.hand });
   }
-  return fromIdx;
+
+  // 第一个行动：大盲之后第一个非弃牌非全下玩家
+  room.currentIdx = findNextSeat(bbIdx, (s) => !s.folded && !s.allIn);
+  // 只有 2 人时，小盲位置的玩家先行动（preflop 特殊）
+  if (activesForDeal.length === 2) {
+    room.currentIdx = sbIdx;
+    if (room.seats[sbIdx].folded || room.seats[sbIdx].allIn) {
+      room.currentIdx = findNextSeat(bbIdx, (s) => !s.folded && !s.allIn);
+    }
+  }
+  room.lastActionUsername = null;
+
+  addLog(`—— 第 ${room.handsPlayed} 手开始（庄家:${room.seats[room.dealerIdx]?.username || '-'}, 小盲:${room.seats[sbIdx]?.username || '-'}, 大盲:${room.seats[bbIdx]?.username || '-'}）`);
+
+  if (remainingActive() <= 1) { finishHand(); return; }
+
+  startTurnTimer();
+  broadcast();
 }
 
-function placeBet(seatIdx, amount, label) {
-  const s = room.seats[seatIdx];
-  if (!s) return 0;
-  const actual = Math.min(amount, s.chips);
-  s.chips -= actual;
-  s.bet += actual;
-  s.totalBet = (s.totalBet || 0) + actual;
-  room.pot += actual;
-  if (s.chips === 0 && actual > 0) s.allIn = true;
-  if (label) addLog(`${s.name} ${label} ${actual}`);
-  return actual;
+function findNextSeat(fromIdx, filterFn) {
+  const max = room.seats.length;
+  for (let step = 1; step <= max; step++) {
+    const idx = (fromIdx + step) % max;
+    if (room.seats[idx] && filterFn(room.seats[idx], idx)) return idx;
+  }
+  return -1;
+}
+function remainingActive() {
+  let c = 0;
+  for (let i = 0; i < room.seats.length; i++)
+    if (room.seats[i] && !room.seats[i].folded) c++;
+  return c;
+}
+function remainingCanAct() {
+  let c = 0;
+  for (let i = 0; i < room.seats.length; i++) {
+    const s = room.seats[i];
+    if (s && !s.folded && !s.allIn) c++;
+  }
+  return c;
 }
 
-function handleAction(seatIdx, action) {
-  const s = room.seats[seatIdx];
-  if (!s || s.folded) return;
+// ============ 玩家操作 ============
+function handleAction(idx, action) {
+  const s = room.seats[idx];
+  if (!s || s.folded || s.allIn) return;
   const toCall = room.currentBet - s.bet;
+  const type = action && action.type;
+  clearTurnTimer();
 
-  if (action.type === 'fold') {
+  if (type === 'fold') {
     s.folded = true;
-    addLog(`${s.name} 弃牌`);
-    if (onlyOneLeft()) { finishHand(); return; }
-    advanceToNextActive();
-  } else if (action.type === 'check') {
-    if (toCall > 0) { // cannot check, treat as call of zero? ignore
-      return;
-    }
-    addLog(`${s.name} 过牌`);
-    advanceToNextActive();
-  } else if (action.type === 'call') {
+    addLog(`${s.username} 弃牌`);
+  } else if (type === 'check') {
+    if (toCall > 0) { startTurnTimer(); return; }
+    addLog(`${s.username} 过牌`);
+  } else if (type === 'call') {
     const paid = Math.min(toCall, s.chips);
-    placeBet(seatIdx, paid, '跟注');
-    if (onlyOneLeft()) { finishHand(); return; }
-    advanceToNextActive();
-  } else if (action.type === 'raise') {
-    const target = Math.max(room.currentBet + room.minRaise, +action.amount || 0);
-    const total = Math.min(target, s.bet + s.chips);
-    const addAmount = total - s.bet;
-    if (addAmount <= 0 || total < room.currentBet + room.minRaise) {
-      // treat as call if not enough for raise
-      const paid = Math.min(toCall, s.chips);
-      placeBet(seatIdx, paid, '跟注');
-      advanceToNextActive();
+    s.chips -= paid; s.bet += paid; s.totalBet += paid; room.pot += paid;
+    if (s.chips === 0) s.allIn = true;
+    addLog(`${s.username} 跟注 ${paid}${s.allIn ? '（全下）' : ''}`);
+  } else if (type === 'raise') {
+    let target = +action.amount;
+    if (isNaN(target) || target <= 0) { startTurnTimer(); return; }
+    // 合法的最小加注目标 = currentBet + minRaise；不超过自己总支付能力（bet + chips）
+    const minTarget = room.currentBet + room.minRaise;
+    const maxTarget = s.bet + s.chips;
+    if (maxTarget <= room.currentBet) { startTurnTimer(); return; } // 不够加注
+    target = Math.max(target, room.currentBet + 1);
+    target = Math.min(target, maxTarget);
+    // 如果小于 minTarget，且玩家支付能力 < minTarget，则允许全下
+    if (target < minTarget && target < maxTarget) {
+      startTurnTimer();
       return;
     }
-    const raiseBy = total - room.currentBet;
-    room.minRaise = Math.max(room.minRaise, raiseBy);
-    room.currentBet = total;
-    placeBet(seatIdx, addAmount, `加注到 ${total}`);
-    room.lastAggressorIdx = seatIdx;
-    if (onlyOneLeft()) { finishHand(); return; }
-    advanceToNextActive();
-  } else if (action.type === 'allin') {
+    target = Math.min(target, maxTarget);
+    // 更新 minRaise：本次加注的实际增量
+    const raiseAmount = target - room.currentBet;
+    room.minRaise = Math.max(room.minRaise, raiseAmount);
+
+    const addAmount = target - s.bet;
+    room.currentBet = target;
+    s.chips -= addAmount; s.bet += addAmount; s.totalBet += addAmount; room.pot += addAmount;
+    if (s.chips === 0) s.allIn = true;
+    addLog(`${s.username} 加注到 ${target}${s.allIn ? '（全下）' : ''}`);
+  } else if (type === 'allin') {
     const total = s.bet + s.chips;
-    const addAmount = total - s.bet;
-    if (total > room.currentBet) {
-      const raiseBy = total - room.currentBet;
-      room.minRaise = Math.max(room.minRaise, raiseBy);
-      room.currentBet = total;
-      placeBet(seatIdx, addAmount, `全下 ${total}`);
-      room.lastAggressorIdx = seatIdx;
+    if (total <= room.currentBet) {
+      // 视为跟注（或弃牌）
+      const paid = Math.min(toCall, s.chips);
+      s.chips -= paid; s.bet += paid; s.totalBet += paid; room.pot += paid;
+      s.allIn = true;
+      addLog(`${s.username} 跟注 ${paid}（全下）`);
     } else {
-      placeBet(seatIdx, addAmount, `全下 ${total}`);
+      const raiseAmount = total - room.currentBet;
+      room.minRaise = Math.max(room.minRaise, raiseAmount);
+      const addAmount = total - s.bet;
+      room.currentBet = total;
+      s.chips -= addAmount; s.bet += addAmount; s.totalBet += addAmount; room.pot += addAmount;
+      s.allIn = true;
+      addLog(`${s.username} 全下 ${total}`);
     }
-    if (onlyOneLeft()) { finishHand(); return; }
-    advanceToNextActive();
   } else {
+    startTurnTimer(); return;
+  }
+
+  room.lastActionUsername = s.username;
+  if (remainingActive() <= 1) { finishHand(); return; }
+  advanceTurn();
+}
+
+function advanceTurn() {
+  // 判断本轮是否结束：所有未弃牌玩家要么已匹配 currentBet，要么全下
+  const actives = [];
+  for (let i = 0; i < room.seats.length; i++) {
+    const s = room.seats[i];
+    if (s && !s.folded) actives.push({ s, i });
+  }
+  const everyoneMatched = actives.every((x) => x.s.allIn || x.s.bet >= room.currentBet);
+  // 是否还有人可以行动（非全下 + 未弃牌）
+  const canAct = actives.filter((x) => !x.s.allIn);
+
+  if (everyoneMatched && (canAct.length === 0 || room.lastActionUsername != null)) {
+    // 检查：如果能行动的玩家都已匹配 currentBet，并且有玩家做过 "加注/跟注" 动作
+    if (canAct.length === 0 || room.lastActionUsername) {
+      nextBettingRound();
+      return;
+    }
+  }
+  // 找下一个能行动的玩家（非弃牌 + 非全下 + 还没跟注完）
+  const next = findNextSeat(room.currentIdx, (s) => !s.folded && !s.allIn && (s.bet < room.currentBet || room.currentBet === 0));
+  if (next < 0) {
+    // 没人需要行动了（都已匹配或全下）
+    nextBettingRound();
     return;
   }
-  broadcastState();
-}
-
-function onlyOneLeft() {
-  const remaining = room.seats.filter(s => s && !s.folded);
-  return remaining.length <= 1;
-}
-
-function advanceToNextActive() {
-  if (onlyOneLeft()) { finishHand(); return; }
-  // If we've come back to last aggressor and everyone else has matched bet, end round.
-  const next = nextActivePlayer(room.currentIdx);
-  // Check if all active players have bet equal to currentBet or are all-in
-  const active = room.seats.map((s, i) => ({ s, i })).filter(x => x.s && !x.s.folded);
-  const allMatched = active.every(x => x.s.bet === room.currentBet || x.s.chips === 0);
-  const roundComplete = allMatched && (next === room.lastAggressorIdx || active.length === 1 || active.every(x => x.s.bet === room.currentBet || x.s.chips === 0));
-
-  if (roundComplete && room.currentIdx >= 0 && isRoundCompleteAfter(room.currentIdx)) {
-    nextBettingRound();
-  } else {
-    room.currentIdx = next;
-    startTurnTimer();
-    broadcastState();
-  }
-}
-
-function isRoundCompleteAfter(justActedIdx) {
-  // A round is complete when all active non-folded players who are not all-in
-  // have either matched currentBet or folded, AND we've cycled back to the last aggressor.
-  const active = room.seats.map((s, i) => ({ s, i })).filter(x => x.s && !x.s.folded && x.s.chips > 0);
-  if (active.length <= 1) return true;
-  const allMatched = active.every(x => x.s.bet === room.currentBet);
-  // Returning to last aggressor
-  return allMatched && justActedIdx === room.lastAggressorIdx;
+  room.currentIdx = next;
+  startTurnTimer();
+  broadcast();
 }
 
 function nextBettingRound() {
-  // collect bets into side pots (simplified: single pot for now, works fine when no all-ins; we'll do proper side pot below)
-  // reset per-round bet tracking but keep totalBet. Use simple side pots.
-  collectBetsIntoPot();
+  clearTurnTimer();
+  const active = room.seats.filter((s) => s && !s.folded);
+  if (active.length <= 1) { finishHand(); return; }
+
+  // 重置本轮 bet，currentBet，minRaise
   room.currentBet = 0;
   room.minRaise = room.settings.bigBlind;
-  room.seats.forEach(s => { if (s) s.bet = 0; });
+  room.lastActionUsername = null;
+  room.seats.forEach((s) => { if (s) s.bet = 0; });
 
   if (room.phase === 'preflop') {
     room.phase = 'flop';
-    room.community.push(room.deck.pop(), room.deck.pop(), room.deck.pop());
-    addLog(`翻牌：${cardsToString(room.community)}`);
+    if (room.deck && room.deck.length >= 3)
+      room.community.push(room.deck.pop(), room.deck.pop(), room.deck.pop());
+    addLog(`翻牌：${room.community.map((c) => c.rank + c.suit).join(' ')}`);
   } else if (room.phase === 'flop') {
     room.phase = 'turn';
-    room.community.push(room.deck.pop());
-    addLog(`转牌：${cardsToString(room.community)}`);
+    if (room.deck && room.deck.length >= 1) room.community.push(room.deck.pop());
+    addLog(`转牌：${room.community.map((c) => c.rank + c.suit).join(' ')}`);
   } else if (room.phase === 'turn') {
     room.phase = 'river';
-    room.community.push(room.deck.pop());
-    addLog(`河牌：${cardsToString(room.community)}`);
+    if (room.deck && room.deck.length >= 1) room.community.push(room.deck.pop());
+    addLog(`河牌：${room.community.map((c) => c.rank + c.suit).join(' ')}`);
   } else if (room.phase === 'river') {
-    finishHand();
-    return;
+    finishHand(); return;
   }
 
-  // first to act = first active after dealer
-  room.currentIdx = nextActivePlayer(room.dealerIdx);
-  room.lastAggressorIdx = room.currentIdx;
-
-  // If only one player can still act (others all-in or folded), auto-deal rest
-  const canAct = room.seats.filter(s => s && !s.folded && s.chips > 0);
-  if (canAct.length < 2) {
-    // deal remaining community cards one at a time
+  // 如果没人能行动（都全下），自动开牌
+  const nonAllIn = room.seats.filter((s) => s && !s.folded && !s.allIn);
+  if (nonAllIn.length < 2) {
+    room.currentIdx = -1;
+    broadcast();
     setTimeout(() => nextBettingRound(), 1500);
-    broadcastState();
     return;
   }
+
+  room.currentIdx = findNextSeat(room.dealerIdx, (s) => !s.folded && !s.allIn);
+  if (room.currentIdx < 0) { finishHand(); return; }
   startTurnTimer();
-  broadcastState();
+  broadcast();
 }
 
-function collectBetsIntoPot() {
-  // Side-pot logic: group by ascending totalBet. For simplicity we'll build pots array.
-  // Compute: sort active (including all-in) by totalBet ascending, build contribution levels.
-  const contribs = [];
-  for (let i = 0; i < MAX_SEATS; i++) {
-    const s = room.seats[i];
-    if (s && s.totalBet > 0 && !s.folded) contribs.push({ i, amt: s.totalBet });
-    if (s && s.totalBet > 0 && s.folded) {
-      // folded money goes to main pot too — handled by including all contributions
-    }
-  }
-  // All folded bets go to main pot; simplest: compute pots properly.
-  // Actually let's defer side pots and instead compute winner payouts properly below.
-}
-
-function cardsToString(cards) {
-  return cards.map(c => `${c.rank}${c.suit}`).join(' ');
-}
-
-// ===== Showdown & payouts with side pots =====
+// ============ 结算手牌 ============
 function finishHand() {
   clearTurnTimer();
   room.phase = 'showdown';
 
-  // Evaluate each non-folded player
-  const contenders = [];
-  for (let i = 0; i < MAX_SEATS; i++) {
+  const activeNonFolded = [];
+  for (let i = 0; i < room.seats.length; i++) {
+    if (room.seats[i] && !room.seats[i].folded) activeNonFolded.push(i);
+  }
+
+  // 计算每位玩家牌力
+  const handEvals = {};
+  const showHands = {}; // seatIdx -> hand 摊牌展示
+  for (const i of activeNonFolded) {
     const s = room.seats[i];
-    if (s && !s.folded && s.hand.length === 2) {
-      const h = evalHand([...s.hand, ...room.community]);
-      s.handName = HAND_NAMES[h.rank];
-      contenders.push({ i, rank: h.rank, tiebreak: h.tiebreak, totalBet: s.totalBet, name: s.name });
+    if (s.hand && s.hand.length === 2 && room.community.length >= 3) {
+      s.handEval = evalHand([...s.hand, ...room.community]);
+      s.handName = HAND_NAMES[s.handEval.rank] || '';
+      showHands[i] = s.hand;
+    } else {
+      s.handEval = { rank: 0, tiebreak: [] };
+      s.handName = '';
     }
+    handEvals[i] = s.handEval;
   }
 
-  // Determine winners per side pot
-  const pots = buildSidePots();
-  const winnings = {};
-  const winnersList = [];
-  for (const pot of pots) {
-    // eligible = contenders among pot.eligibles
-    const eligible = contenders.filter(c => pot.eligibles.has(c.i));
-    if (eligible.length === 0) continue;
-    const bestRank = Math.max(...eligible.map(c => c.rank));
-    let top = eligible.filter(c => c.rank === bestRank);
-    // tiebreak
-    if (top.length > 1) {
-      const bestTb = top[0].tiebreak;
-      const maxLen = Math.max(...top.map(t => t.tiebreak.length));
-      for (let k = 0; k < maxLen; k++) {
-        const maxv = Math.max(...top.map(t => t.tiebreak[k] || 0));
-        top = top.filter(t => (t.tiebreak[k] || 0) === maxv);
-        if (top.length === 1) break;
-      }
-    }
-    const share = Math.floor(pot.amount / top.length);
-    const remainder = pot.amount - share * top.length;
-    top.forEach((t, idx) => {
-      const gain = share + (idx < remainder ? 1 : 0);
-      winnings[t.i] = (winnings[t.i] || 0) + gain;
-      if (!winnersList.find(w => w.i === t.i)) winnersList.push({ i: t.i, name: t.name, handName: (room.seats[t.i]?.handName) || '' });
-    });
+  // 构建投注 map（总投入）
+  const contributions = new Map();
+  for (let i = 0; i < room.seats.length; i++) {
+    if (room.seats[i] && room.seats[i].totalBet > 0) contributions.set(i, room.seats[i].totalBet);
+  }
+  const foldedSet = new Set();
+  for (let i = 0; i < room.seats.length; i++) {
+    if (room.seats[i] && room.seats[i].folded) foldedSet.add(i);
   }
 
-  // Distribute
-  for (const [i, amt] of Object.entries(winnings)) {
-    const seat = room.seats[+i];
-    if (seat) {
-      seat.chips += amt;
-      addLog(`${seat.name} 赢得 ${amt}`);
-    }
+  // 分配边池并更新 winnersInfo
+  const winnersInfo = distributeSidePots(contributions, foldedSet, handEvals);
+  room.winnersInfo = winnersInfo;
+
+  // 单独发送赢家手牌给前端（用于摊牌展示）
+  io.emit('showdown', { winnersInfo, hands: showHands });
+
+  // 日志
+  for (const w of winnersInfo) {
+    const handTxt = w.handName ? `（${w.handName}）` : '';
+    addLog(`🏆 ${w.username}${handTxt} 赢得 ${w.amount}`);
   }
+  // 更新统计
+  for (const w of winnersInfo) {
+    const idx = room.seats.findIndex((s) => s && s.username === w.username);
+    if (idx >= 0 && users[w.username] && users[w.username].stats) users[w.username].stats.wins++;
+  }
+  for (const i of activeNonFolded) {
+    if (users[room.seats[i].username] && users[room.seats[i].username].stats)
+      users[room.seats[i].username].stats.hands++;
+  }
+  saveUsers(users);
 
-  // Rebuild winnersList with final amounts
-  room.winners = winnersList.map(w => ({ seat: w.i, name: w.name, handName: w.handName, amount: winnings[w.i] || 0 }));
+  broadcast();
 
-  room.phase = 'showdown';
-  broadcastState();
-
-  // After showdown pause, go to handEnd
+  // 3 秒后进入手牌结束阶段（房主可再次开始）
   setTimeout(() => {
     room.phase = 'handEnd';
-    // players who lost all chips are moved to folded state with 0 chips — allowed to stay as observer but unable to continue unless rebuy
-    room.seats.forEach(s => {
-      if (s) {
-        s.folded = false; s.allIn = false; s.bet = 0; s.totalBet = 0; s.hand = []; s.handName = '';
-      }
-    });
     room.community = [];
     room.pot = 0;
-    broadcastState();
-  }, 5000);
+    room.currentIdx = -1;
+    room.seats.forEach((s) => {
+      if (s) { s.hand = []; s.folded = false; s.allIn = false; s.bet = 0; s.totalBet = 0; s.handName = ''; s.handEval = null; }
+    });
+    broadcast();
+  }, 3500);
 }
 
-function buildSidePots() {
-  // Collect contributions from all players (including folded, their money goes to pots)
-  const contribs = [];
-  for (let i = 0; i < MAX_SEATS; i++) {
-    const s = room.seats[i];
-    if (s && s.totalBet > 0) contribs.push({ i, amt: s.totalBet, folded: s.folded });
-  }
-  const levels = [...new Set(contribs.map(c => c.amt))].sort((a, b) => a - b);
-  const pots = [];
+// ============ 边池分配 ============
+function distributeSidePots(contributions, foldedSet, handEvals) {
+  const sortedAmounts = [...new Set([...contributions.values()])].sort((a, b) => a - b);
   let prev = 0;
-  for (const level of levels) {
+  const winners = []; // [{seatIdx, amount}]
+  const winningsMap = {}; // seatIdx -> total
+
+  for (const level of sortedAmounts) {
     const diff = level - prev;
     if (diff <= 0) continue;
-    const eligibles = new Set();
-    let amount = 0;
-    for (const c of contribs) {
-      if (c.amt >= level) {
-        // they paid at least `level` total; their contribution to this level is diff if c.amt >= level
-        // Actually each player contributes `diff` for each level they reached
+    let pot = 0;
+    const eligible = [];
+    for (const [seatIdx, amt] of contributions.entries()) {
+      if (amt >= level) {
+        pot += diff;
+        if (!foldedSet.has(seatIdx)) eligible.push(seatIdx);
       }
     }
-    // simpler: each player contributes `diff` for every level <= their amt
-    for (const c of contribs) {
-      if (c.amt >= level) {
-        amount += diff;
-        if (!c.folded) eligibles.add(c.i);
+    if (pot <= 0) continue;
+    if (eligible.length === 0) continue;
+    if (eligible.length === 1) {
+      const winner = eligible[0];
+      winningsMap[winner] = (winningsMap[winner] || 0) + pot;
+      if (room.seats[winner]) room.seats[winner].chips += pot;
+    } else {
+      // 比牌
+      let bestRank = -1, bestTb = [], winnersAtLevel = [];
+      for (const s of eligible) {
+        const h = handEvals[s];
+        if (!h) continue;
+        if (h.rank > bestRank || (h.rank === bestRank && compareTiebreak(h.tiebreak, bestTb) > 0)) {
+          bestRank = h.rank; bestTb = h.tiebreak; winnersAtLevel = [s];
+        } else if (h.rank === bestRank && compareTiebreak(h.tiebreak, bestTb) === 0) {
+          winnersAtLevel.push(s);
+        }
+      }
+      if (winnersAtLevel.length === 0) continue;
+      const share = Math.floor(pot / winnersAtLevel.length);
+      let remainder = pot - share * winnersAtLevel.length;
+      for (const w of winnersAtLevel) {
+        const gain = share + (remainder-- > 0 ? 1 : 0);
+        winningsMap[w] = (winningsMap[w] || 0) + gain;
+        if (room.seats[w]) room.seats[w].chips += gain;
       }
     }
-    pots.push({ amount, eligibles });
     prev = level;
   }
-  // If no pots (shouldn't happen), return one pot = 0
-  return pots.length ? pots : [{ amount: 0, eligibles: new Set() }];
+
+  // 返回给前端的信息
+  const info = [];
+  for (const [idx, amt] of Object.entries(winningsMap)) {
+    if (amt > 0) {
+      const s = room.seats[+idx];
+      info.push({
+        username: s ? s.username : '?',
+        amount: amt,
+        handName: s && s.handName ? s.handName : '',
+        seat: +idx,
+      });
+    }
+  }
+  return info;
 }
 
-// ===== Turn Timer =====
-let turnInterval = null;
+function compareTiebreak(a, b) {
+  if (!a || !b) return 0;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const av = a[i] || 0, bv = b[i] || 0;
+    if (av !== bv) return av - bv;
+  }
+  return 0;
+}
+
+// ============ 回合计时器 ============
 function startTurnTimer() {
   clearTurnTimer();
-  room.turnTimeLeft = room.settings.turnTime;
-  turnInterval = setInterval(() => {
-    room.turnTimeLeft--;
-    if (room.turnTimeLeft <= 0) {
-      clearTurnTimer();
-      const seatIdx = room.currentIdx;
-      if (seatIdx < 0) return;
-      const s = room.seats[seatIdx];
-      if (!s) return;
-      // timeout: if toCall>0 fold (or all-in if zero chips), else check
-      const toCall = room.currentBet - s.bet;
-      if (toCall > 0) {
-        handleAction(seatIdx, { type: 'fold' });
-      } else {
-        handleAction(seatIdx, { type: 'check' });
-      }
-    } else {
-      io.emit('tick', { left: room.turnTimeLeft });
-    }
+  room.turnTimeout = setTimeout(() => {
+    const idx = room.currentIdx;
+    if (idx < 0 || !room.seats[idx]) return;
+    const s = room.seats[idx];
+    const toCall = room.currentBet - s.bet;
+    addLog(`${s.username} 超时`);
+    if (toCall > 0) handleAction(idx, { type: 'fold' });
+    else handleAction(idx, { type: 'check' });
+  }, room.settings.turnTime * 1000);
+  let left = room.settings.turnTime;
+  io.emit('tick', { left });
+  room.turnTimer = setInterval(() => {
+    left--;
+    io.emit('tick', { left });
+    if (left <= 0) clearTurnTimer();
   }, 1000);
 }
 function clearTurnTimer() {
-  if (turnInterval) { clearInterval(turnInterval); turnInterval = null; }
-  room.turnTimeLeft = 0;
+  if (room.turnTimer) { clearInterval(room.turnTimer); room.turnTimer = null; }
+  if (room.turnTimeout) { clearTimeout(room.turnTimeout); room.turnTimeout = null; }
 }
 
-// ===== API =====
-app.get('/api/health', (req, res) => res.json({ ok: true, players: seatedPlayers().length }));
-
+// ============ 启动 ============
 const PORT = process.env.PORT || 3000;
+// 初始化 seats
+for (let i = 0; i < room.settings.maxPlayers; i++) room.seats.push(null);
 server.listen(PORT, () => {
-  console.log(`🎰 Texas Hold'em server running on http://localhost:${PORT}`);
+  console.log(`🎰 德州扑克已启动 - http://localhost:${PORT}`);
+  console.log(`   (移动端请用同一局域网访问该 IP)`);
 });
